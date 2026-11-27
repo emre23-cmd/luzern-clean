@@ -4,12 +4,19 @@ from urllib.parse import urlencode
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from decimal import Decimal, ROUND_HALF_UP
+
 import streamlit as st
 
 
 st.set_page_config(page_title="Luzern Clean", page_icon="🌿", layout="wide")
 
 SWISS_TIME = ZoneInfo("Europe/Zurich")
+CLEANER_GROSS_CENTS = 3500
+# Gross cleaner pay represents 82% of standard labour revenue.
+CUSTOMER_HOURLY_CENTS = 4268
+TERMS_VERSION = "Pilot proposal · 27 November 2026"
+
 
 AREAS = {
     "Luzern": (47.0502, 8.3093),
@@ -25,15 +32,19 @@ DEEP = "Deep cleaning"
 MOVE_OUT = "Move-out cleaning"
 
 SERVICES = {
-    REGULAR: (2, 45, "Routine cleaning for kitchens, bathrooms, floors and surfaces."),
-    DEEP: (3, 55, "Extra attention to buildup and hard-to-reach areas."),
-    MOVE_OUT: (4, 60, "A thorough clean for an empty home before handover."),
+    REGULAR: (2, 35, "Routine cleaning for kitchens, bathrooms, floors and surfaces."),
+    DEEP: (3, 35, "Extra attention to buildup and hard-to-reach areas."),
+    MOVE_OUT: (4, 35, "A thorough clean for an empty home before handover."),
 }
 
 EXTRAS = {
     "Bring cleaning supplies": 12,
     "Clean inside the oven": 25,
     "Clean inside the fridge": 20,
+    "Interior windows (up to 4 accessible panes)": 25,
+    "Ironing (up to 10 items)": 20,
+    "Inside kitchen cupboards (empty)": 25,
+    "Balcony sweep (up to 10 m²)": 15,
 }
 
 WEEKDAYS = (0, 1, 2, 3, 4)
@@ -51,7 +62,7 @@ TEAM = [
     ("Salma", "Head of Customer Experience", "Customer support, service feedback and issue resolution."),
     ("Akin", "Head of IT & Infrastructure", "Platform development, infrastructure and reliability."),
     ("Sardor", "Head of Marketing", "Brand strategy, marketing campaigns and customer acquisition."),
-    ("Tapesh", "Head of Partnerships & Growth", "Local partnerships, cleaner network growth and expansion."),
+    ("Tapash", "Head of Partnerships & Growth", "Local partnerships, cleaner network growth and expansion."),
 ]
 
 
@@ -122,6 +133,28 @@ CLEANERS = {
     ),
 }
 
+# Additional fictional profiles for the presentation catalogue.
+for profile_id, name, base, languages, pets, days, hours in [
+    ("maria", "Maria C.", "Luzern", ("English", "German", "Spanish"), BOTH_PETS, WEEKDAYS, (8, 17)),
+    ("oliver", "Oliver S.", "Meggen", ("English", "German"), ("Dogs",), MON_SAT, (9, 18)),
+    ("fatima", "Fatima E.", "Greppen", ("English", "French", "Arabic"), BOTH_PETS, WEEKDAYS, (8, 17)),
+    ("lucas", "Lucas V.", "Weggis", ("English", "German", "Portuguese"), BOTH_PETS, (1, 3, 5), (10, 19)),
+    ("anna", "Anna W.", "Vitznau", ("English", "German", "Polish"), ("Cats",), (0, 2, 4), (8, 16)),
+    ("mehmet", "Mehmet D.", "Küssnacht am Rigi", ("English", "German", "Turkish"), BOTH_PETS, MON_SAT, (9, 18)),
+    ("isabel", "Isabel T.", "Luzern", ("English", "Italian", "German"), ("Cats",), (0, 1, 2, 3), (8, 17)),
+    ("noah", "Noah B.", "Meggen", ("English", "German", "French"), BOTH_PETS, (4, 5, 6), (11, 20)),
+    ("priya", "Priya N.", "Weggis", ("English", "German", "Hindi"), BOTH_PETS, WEEKDAYS, (9, 17)),
+    ("elena", "Elena G.", "Vitznau", ("English", "German", "Italian"), BOTH_PETS, (1, 3, 5), (9, 18)),
+]:
+    coverage = tuple(AREAS) if base in ("Luzern", "Meggen") else (
+        base, "Greppen", "Weggis", "Vitznau"
+    )
+    CLEANERS[profile_id] = cleaner(
+        name, base, tuple(dict.fromkeys(coverage)), tuple(SERVICES), languages,
+        4.8, 0, 0, pets, days, hours, None,
+        "Sample profile offering regular visits, deep cleaning and move-out cleaning.",
+    )
+
 state = st.session_state
 state.setdefault("lc_orders", [])
 state.setdefault("lc_favourites", set())
@@ -132,6 +165,11 @@ state.setdefault("lc_preferences", {"language": "English", "reminders": True})
 state.setdefault("lc_applications", [])
 state.setdefault("lc_filter", {})
 state.setdefault("lc_checkout_version", 0)
+state.setdefault("lc_partnerships", [])
+state.setdefault("lc_documents", {})
+state.setdefault("lc_upload_version", 0)
+state.setdefault("lc_household", {})
+state.setdefault("lc_tickets", [])
 
 
 def now():
@@ -147,7 +185,7 @@ def maps_url(action, **params):
 
 
 def rate(person, service):
-    return SERVICES[service][1] + person["premium"]
+    return CUSTOMER_HOURLY_CENTS / 100
 
 
 def discount_for(person, slot):
@@ -218,7 +256,18 @@ def toggle_favourite(cleaner_id):
         state.lc_favourites.add(cleaner_id)
 
 
+def cancellation_fee(order, timestamp=None):
+    remaining = (order["starts"] - (timestamp or now())).total_seconds() / 3600
+    fraction = 0 if remaining > 48 else (0.5 if remaining >= 24 else 1)
+    base = order.get("quote", {}).get("gross", order_total(order))
+    return round(base * fraction)
+
+
 def set_status(order, status):
+    if status == "Cancelled":
+        order["cancellation_cents"] = cancellation_fee(order)
+    if status == "In progress":
+        order["clock_in"] = now()
     order["status"] = status
     order["history"].append((status, now()))
 
@@ -302,6 +351,7 @@ def explore():
         language = select("Cleaner language", languages, "language")
 
     st.caption(SERVICES[service][2])
+    st.caption("Fixed cleaner gross pay CHF 35/h · Customer labour price CHF 42.68/h including platform administration.")
 
     a, b, c, d = st.columns([2, 1, 1, 1])
     with a:
@@ -356,13 +406,13 @@ def explore():
             with column, st.container(border=True):
                 identity(person["name"], person["base"])
                 st.write(f"**★ {person['rating']:.1f}** · {person['jobs']} demo jobs")
-                st.write(f"**CHF {rate(person, service)}/hr**")
+                st.write(f"**CHF {rate(person, service):.2f}/hr**")
                 st.caption(f"{pet_label(person)} · " + ", ".join(person["languages"]))
                 if first:
                     st.caption(f"Next opening · {first:%a %d.%m at %H:%M}")
                 if offer:
                     st.html(
-                        f'<span class="lc-offer">Save {discount_for(person, offer)}% '
+                        f'<span class="lc-offer">Save {discount_for(person, offer)}% on admin '
                         f'· {offer:%a %d.%m at %H:%M}</span>'
                     )
                 if st.button("View profile", key=f"profile_{key}", width="stretch"):
@@ -443,14 +493,16 @@ def profile():
         if person["offer"]:
             percent, first_hour, last_hour = person["offer"]
             st.success(
-                f"Save {percent}% on labour for visits starting between "
+                f"Save {percent}% on the platform administration fee for visits starting between "
                 f"{first_hour:02d}:00 and {last_hour:02d}:00 on working days."
             )
 
     with right, st.container(border=True):
         st.subheader(service)
         st.write(f"Visit area · {area}")
-        st.metric("Standard hourly rate", f"CHF {rate(person, service)}")
+        st.metric("Customer labour rate", "CHF 42.68/h")
+        st.caption("Cleaner gross pay CHF 35/h + platform administration CHF 7.68/h.")
+        st.page_link(TERMS_PAGE, label="View pricing and pilot terms")
         if first:
             st.caption(f"Next opening · {first:%a %d.%m at %H:%M}")
         if st.button("Choose date & extras", type="primary", width="stretch"):
@@ -470,106 +522,88 @@ def checkout():
     back(PROFILE_PAGE)
     choice = state.get("lc_choice")
     if not choice:
-        st.info("Choose a cleaner before requesting a visit.")
+        st.info("Choose a cleaner first.")
         return
-
     key, service, area = choice["cleaner"], choice["service"], choice["area"]
     person = CLEANERS[key]
-    minimum = SERVICES[service][0]
-    hourly = rate(person, service)
     today = now().date()
-    preferred = state.get("lc_preferred_slot")
     first, _ = next_openings(key, service)
+    preferred = state.get("lc_preferred_slot")
     default_day = first.date() if first else today + timedelta(days=1)
     if preferred and today <= preferred.date() <= today + timedelta(days=90):
         default_day = preferred.date()
     version = state.lc_checkout_version
-
     st.title("Review your visit")
     st.write(f"{service} with **{person['name']}** in {area}")
-    details, summary = st.columns([3, 2], gap="large")
-
-    with details:
-        hours = st.slider("Estimated cleaning hours", minimum, 8, minimum, key=f"hours_{version}")
-        extras = st.multiselect(
-            "Extras", list(EXTRAS), key=f"extras_{version}",
-            format_func=lambda item: f"{item} (+CHF {EXTRAS[item]})",
-        )
-        a, b = st.columns(2)
-        with a:
-            day = st.date_input(
-                "Visit date", value=default_day, min_value=today,
-                max_value=today + timedelta(days=90), format="DD.MM.YYYY", key=f"day_{version}",
-            )
+    detail, summary = st.columns([3, 2], gap="large")
+    with detail:
+        hours = st.slider("Estimated hours", SERVICES[service][0], 8,
+                          SERVICES[service][0], key=f"hours_{version}")
+        extras = st.multiselect("Additional services", list(EXTRAS),
+            format_func=lambda item: f"{item} (+CHF {EXTRAS[item]})")
+        st.caption("Extras have fixed charges. Their tasks must fit inside the agreed visit duration. Any extra time requires agreement.")
+        day = st.date_input("Visit date", value=default_day, min_value=today,
+                            max_value=today + timedelta(days=90), key=f"day_{version}")
         slots = slots_for(key, day, hours)
-        with b:
-            starts = st.selectbox(
-                "Start time · Swiss local time",
-                slots,
-                index=slots.index(preferred) if preferred in slots else (0 if slots else None),
-                format_func=lambda slot: (
-                    f"{slot:%H:%M} · {discount_for(person, slot)}% off"
-                    if discount_for(person, slot) else f"{slot:%H:%M}"
-                ),
-                placeholder="No openings", key=f"slot_{version}_{day}_{hours}",
-            )
-        if not slots:
-            st.info("Try another date or a shorter visit.")
-
-        st.subheader("Address and payment")
+        starts = st.selectbox("Start time · Swiss local time", slots,
+            index=slots.index(preferred) if preferred in slots else (0 if slots else None),
+            format_func=lambda slot: f"{slot:%H:%M}", placeholder="No openings",
+            key=f"slot_{version}_{day}_{hours}")
         addresses = {
             address_id: item["label"] for address_id, item in state.lc_addresses.items()
             if item["area"] == area
         }
-        address_choices = [None, *addresses]
-        preferred_address = state.get("lc_preferred_address")
-        address = st.selectbox(
-            "Visit address", address_choices,
-            index=address_choices.index(preferred_address) if preferred_address in addresses else 0,
-            format_func=lambda value: addresses.get(value, f"Use {area} only"),
-        )
-        card = st.selectbox(
-            "Payment method", [None, *state.lc_cards],
-            format_func=lambda value: state.lc_cards.get(value, "Pay after service · demo"),
-        )
-        st.page_link(ADDRESSES_PAGE, label="Manage saved addresses")
-        st.page_link(PAYMENTS_PAGE, label="Manage payment methods")
+        address = st.selectbox("Address", [None, *addresses],
+            format_func=lambda value: addresses.get(value, f"{area} · demo location"))
+        card = st.selectbox("Payment method", [None, *state.lc_cards],
+            format_func=lambda value: state.lc_cards.get(value, "Pay after service · demo"))
+        rooms = st.number_input("Number of rooms", min_value=1, max_value=20, value=3)
+        size = st.number_input("Home size (m²)", min_value=10, max_value=1000, value=80)
+        pets = st.multiselect("Pets at home", ["Dogs", "Cats"])
+        instructions = st.text_area("Access instructions / special requests", max_chars=500)
+        materials = st.multiselect("Materials available at home",
+            ["Vacuum cleaner", "Mop", "Microfibre cloths", "General cleaner", "Gloves"])
+        st.page_link(VERIFICATION_PAGE, label="Household onboarding and document checklist")
+        st.page_link(TERMS_PAGE, label="Read pilot terms and cancellation rules")
+        agreed = st.checkbox("I accept the pilot terms and the displayed estimate.")
 
-    labour = hours * hourly * 100
     percent = discount_for(person, starts)
-    discount = labour * percent // 100
-    total = labour - discount + sum(EXTRAS[item] * 100 for item in extras)
-
+    bonus_rate, supply, urgent = capacity_bonus(area, service, starts, hours)
+    quote = quote_price(hours * 60, extras, percent, bonus_rate)
     with summary, st.container(border=True):
-        st.subheader("Price breakdown")
-        st.write(f"{hours} hours × CHF {hourly} · {money(labour)}")
-        if discount:
-            st.success(f"Time-slot discount ({percent}%) · −{money(discount)}")
-        for item in extras:
-            st.write(f"{item} · {money(EXTRAS[item] * 100)}")
-        st.divider()
-        st.metric("Estimated total", money(total))
-        submitted = st.button(
-            "Request booking", type="primary", width="stretch", disabled=starts is None
-        )
-        st.caption("Demo booking · No payment is collected.")
-
+        st.subheader("Transparent price")
+        st.write(f"Cleaner gross pay · {money(quote['gross'])}")
+        st.write(f"Platform administration · {money(quote['platform'])}")
+        if quote["discount"]:
+            st.success(f"Platform-funded offer · −{money(quote['discount'])}")
+        if bonus_rate:
+            st.success(f"Cleaner incentive · +{money(quote['bonus'])}, funded by the platform")
+            st.caption(f"{supply} available cleaners for this slot. Short notice: {'yes' if urgent else 'no'}.")
+        for extra in extras:
+            st.write(f"{extra} · {money(EXTRAS[extra] * 100)}")
+        st.metric("Estimated customer total", money(quote["total"]))
+        st.caption("CHF 35/hour gross pay stays fixed. Incentives and discounts come from the platform budget. Payroll deductions and employer contributions need a separate launch calculation.")
+        submitted = st.button("Request booking", type="primary", width="stretch",
+                              disabled=starts is None or not agreed)
     if submitted:
         if starts not in slots_for(key, day, hours):
-            st.error("That start time is no longer available. Choose another slot.")
+            st.error("Please choose another start time.")
+            return
+        if not set(pets).issubset(person["pets"]):
+            st.error("This cleaner's pet preferences do not match your home.")
             return
         order = {
-            **choice,
-            "id": uuid4().hex[:8].upper(),
-            "starts": starts,
+            **choice, "id": uuid4().hex[:8].upper(), "starts": starts,
             "ends": starts + timedelta(hours=hours),
-            "total_cents": total,
-            "discount_cents": discount,
-            "extras": list(extras),
-            "address": addresses.get(address, area),
+            "total_cents": quote["total"], "discount_cents": quote["discount"],
+            "extras": list(extras), "address": addresses.get(address, area),
             "payment": state.lc_cards.get(card, "Pay after service · demo"),
-            "status": "Requested",
-            "history": [("Requested", now())],
+            "status": "Requested", "history": [("Requested", now())],
+            "terms_version": TERMS_VERSION, "accepted_at": now(),
+            "quote": quote, "offer_percent": percent, "bonus_rate": bonus_rate,
+            "capacity_at_booking": supply, "estimated_minutes": hours * 60,
+            "home": {"rooms": rooms, "size": size, "pets": pets,
+                     "instructions": instructions, "materials": materials},
         }
         state.lc_orders.append(order)
         state.lc_order_id = order["id"]
@@ -642,14 +676,39 @@ def booking_detail():
         if status in STATUSES:
             step = STATUSES.index(status)
             st.progress((step + 1) / len(STATUSES))
-            if status in ACTIVE:
+            if status in ACTIVE and status != "In progress":
                 following = STATUSES[step + 1]
                 st.button(
                     f"Demo · mark as {following.lower()}",
                     on_click=set_status, args=(order, following),
                 )
+        if status == "In progress":
+            st.caption("Clock-in recorded. Demo clock-out uses agreed minutes below.")
+            minutes = st.number_input("Agreed billable minutes", min_value=1, max_value=480,
+                value=order.get("estimated_minutes", 120), key=f"minutes_{order['id']}")
+            extra_time = minutes > order.get("estimated_minutes", 120)
+            approved = st.checkbox("Household agrees to the additional time",
+                key=f"overtime_{order['id']}") if extra_time else True
+            if st.button("Clock out and finalise demo", disabled=not approved):
+                final = quote_price(minutes, order["extras"], order.get("offer_percent", 0),
+                                    order.get("bonus_rate", 0))
+                order["total_cents"] = final["total"]
+                order["actual_minutes"] = minutes
+                order["final_quote"] = final
+                order["clock_out"] = now()
+                set_status(order, "Completed")
+                st.rerun()
         if status in ("Requested", "Confirmed"):
+            st.caption(f"Cancellation compensation now: {money(cancellation_fee(order))}, fully allocated to cleaner.")
             st.button("Cancel booking", on_click=set_status, args=(order, "Cancelled"))
+        if status == "Cancelled":
+            st.caption(f"Cancellation compensation · {money(order.get('cancellation_cents', 0))}")
+        if status == "Completed" and "final_quote" in order:
+            final = order["final_quote"]
+            st.write(f"Recorded time · {order['actual_minutes']} minutes")
+            st.write(f"Cleaner gross + incentive · {money(final['gross'] + final['bonus'])}")
+            st.download_button("Download visit summary", settlement_text(order),
+                file_name=f"visit-{order['id']}.txt", mime="text/plain")
         if status in ("Completed", "Cancelled") and st.button("Book again", type="primary"):
             state.lc_choice = {key: order[key] for key in ("cleaner", "area", "service")}
             state.lc_preferred_address = None
@@ -678,6 +737,8 @@ def account():
         ("Saved addresses", f"{len(state.lc_addresses)} saved", ADDRESSES_PAGE),
         ("Payment methods", f"{len(state.lc_cards)} demo cards", PAYMENTS_PAGE),
         ("Account settings", "Language and reminder preferences", SETTINGS_PAGE),
+        ("Household onboarding", "Sample identity and record checklist", VERIFICATION_PAGE),
+        ("Terms & Privacy", "Pricing, cancellations and support", TERMS_PAGE),
     ]:
         with st.container(border=True):
             st.page_link(page, label=label)
@@ -777,7 +838,7 @@ def about():
         st.subheader("Our vision")
         st.write(
             "Build a trusted regional platform where households can book repeat visits "
-            "with confidence and independent cleaners can grow a local client base."
+            "with confidence and cleaners can grow a local client base with households as employers and the platform supporting administration."
         )
 
     st.subheader("Leadership team")
@@ -789,7 +850,7 @@ def about():
 
     st.subheader("How we work")
     principles = [
-        ("Transparent pricing", "Review hours, extras and applicable discounts before booking."),
+        ("Transparent pricing", "Review hours, extras and applicable offers before booking."),
         ("Local coverage", "Choose cleaners by municipality, services, languages and pet policy."),
         ("Consistent service", "Our proposed onboarding uses service standards and a practical assessment."),
     ]
@@ -802,8 +863,8 @@ def about():
         st.markdown("**Where is the platform designed to operate?**")
         st.write(", ".join(AREAS) + ".")
         st.markdown("**How are discounts calculated?**")
-        st.write("Eligible start times reduce the labour subtotal. Extras are charged at their listed prices.")
-        st.markdown("**Can I apply as an independent cleaner?**")
+        st.write("Eligible start times reduce only the platform fee. Cleaner gross pay remains CHF 35/hour. Extras have fixed prices.")
+        st.markdown("**Can I apply to join the cleaner network?**")
         st.write("Yes. The demo application lets you choose the areas and services you would offer.")
 
     left, right = st.columns(2)
@@ -814,69 +875,411 @@ def about():
 
 
 def become_cleaner():
-    hero(
-        "Become a certified cleaner",
-        "Apply to join the Luzern Clean network and offer services in your area.",
-    )
+    hero("Become a platform-approved cleaner", "Build your local schedule with clear pay and a community behind you.")
+    a, b, c = st.columns(3)
+    a.metric("Fixed gross pay", "CHF 35/hour")
+    b.metric("Low-supply incentive", "Up to CHF 8/hour")
+    c.metric("Sample profiles", len(CLEANERS))
     left, right = st.columns([2, 3], gap="large")
-
     with left:
-        st.subheader("How onboarding works")
-        steps = [
-            ("Apply", "Tell us where you work and which services you offer."),
-            ("Meet the team", "Discuss availability, experience and service expectations."),
-            ("Complete an assessment", "Walk through a sample visit and the service checklist."),
-            ("Platform approval", "Approved cleaners can publish their profile and availability."),
-        ]
-        for title, description in steps:
+        st.subheader("Application to approval")
+        for title, description in [
+            ("Application", "Experience, references, service areas and availability."),
+            ("Document review", "Identity, work eligibility, criminal record and debt extract."),
+            ("Online interview", "Languages, pet preferences, safety and service scope."),
+            ("Practical assessment", "Cleaning checklist and product use workshop."),
+            ("Platform approval", "A human reviews the application before any profile goes live."),
+        ]:
             with st.container(border=True):
-                st.markdown(f"**{title}**")
+                st.write(f"**{title}**")
                 st.write(description)
-        st.caption("This is the proposed platform onboarding process. The demo does not issue certification.")
-
+        st.caption("Approval in this prototype is a proposed internal process, not a government qualification.")
+        st.page_link(TERMS_PAGE, label="Cleaner terms and data handling")
     with right, st.container(border=True):
-        st.subheader("Cleaner application")
-        st.caption("Use sample details. Applications stay in this session.")
-        with st.form("cleaner_application"):
-            a, b = st.columns(2)
-            with a:
-                name = st.text_input("Full name", max_chars=80)
-                experience = st.selectbox(
-                    "Cleaning experience", ["New to professional cleaning", "Under 1 year", "1–3 years", "4+ years"]
-                )
-            with b:
-                email = st.text_input("Email", max_chars=120)
-                pets = st.multiselect("Pets you can work around", ["Dogs", "Cats"])
-
-            areas = st.multiselect("Where can you work?", list(AREAS))
-            services = st.multiselect("Which services do you offer?", list(SERVICES))
-            notes = st.text_area("Tell us a little about your work", max_chars=500)
-            submitted = st.form_submit_button("Submit demo application", type="primary", width="stretch")
-
+        version = state.lc_upload_version
+        st.caption("Upload blank/sample PDFs or images only. Files are checked in memory and discarded after submission.")
+        with st.form(f"application_{version}"):
+            name = st.text_input("Full name", max_chars=80)
+            email = st.text_input("Email", max_chars=120)
+            phone = st.text_input("Phone", max_chars=30)
+            experience = st.selectbox("Cleaning experience", ["New", "Under 1 year", "1–3 years", "4+ years"])
+            areas = st.multiselect("Service areas", list(AREAS))
+            services = st.multiselect("Services offered", list(SERVICES))
+            languages = st.multiselect("Languages", ["English", "German", "French", "Italian", "Turkish", "Arabic", "Portuguese", "Spanish", "Other"])
+            days = st.multiselect("Available days", list(DAY_NAMES))
+            pets = st.multiselect("Pets you can work around", ["Dogs", "Cats"])
+            references = st.text_area("Experience and references · sample details", max_chars=500)
+            st.subheader("Onboarding documents")
+            uploads = {
+                label: st.file_uploader(label, type=["pdf", "png", "jpg", "jpeg"],
+                    key=f"application_{version}_{index}")
+                for index, label in enumerate(DOCUMENTS)
+            }
+            consent = st.checkbox("I accept the pilot terms and consent to this sample document check.")
+            submitted = st.form_submit_button("Submit sample application", type="primary")
         if submitted:
-            email = email.strip()
-            local, separator, domain = email.partition("@")
-            if not name.strip() or not areas or not services:
-                st.error("Enter your name and select at least one area and service.")
-            elif not separator or not local or "." not in domain or any(c.isspace() for c in email):
-                st.error("Enter a sample email such as name@example.com.")
-            elif any(item["email"].casefold() == email.casefold() for item in state.lc_applications):
-                st.info("An application with this email already exists in this session.")
+            error = document_error(uploads)
+            if not name.strip() or not valid_email(email) or not areas or not services or not days or not languages:
+                st.error("Complete your name, valid email, areas, services, languages and days.")
+            elif not consent:
+                st.error("Accept the pilot terms before submitting.")
+            elif error:
+                st.error(error)
+            elif any(item["email"].casefold() == email.strip().casefold() for item in state.lc_applications):
+                st.info("An application already exists for this email in this session.")
             else:
-                reference = f"LC-{uuid4().hex[:6].upper()}"
+                ref = f"LC-{uuid4().hex[:6].upper()}"
                 state.lc_applications.append({
-                    "reference": reference, "name": name.strip(), "email": email,
-                    "areas": areas, "services": services, "experience": experience,
-                    "pets": pets, "notes": notes.strip(),
+                    "reference": ref, "name": name.strip(), "email": email.strip(),
+                    "phone": phone.strip(), "areas": areas, "services": services,
+                    "languages": languages, "days": days, "pets": pets,
+                    "experience": experience, "references": references,
+                    "documents": document_metadata(uploads), "status": "Pending human review",
+                    "terms_version": TERMS_VERSION, "submitted": now(),
                 })
-                st.success(f"Demo application saved · Reference {reference}")
-
-    if state.lc_applications:
-        st.subheader("Applications in this session")
+                state.lc_application_notice = ref
+                state.lc_upload_version += 1
+                st.rerun()
+        if state.get("lc_application_notice"):
+            st.success(f"Application saved · {state.lc_application_notice} · Pending human review")
+    with st.expander("My application in this session"):
         for item in reversed(state.lc_applications):
+            st.text(f"{item['name']} · {item['reference']} · {item.get('status', 'Pending review')}")
+            for doc in item.get("documents", []):
+                st.caption(f"{doc['type']} · {doc['size']} bytes · Received for sample check")
+
+
+
+
+DOCUMENTS = (
+    "ID or passport · sample",
+    "Work eligibility document · sample",
+    "Criminal record extract · sample",
+    "Debt collection extract · sample",
+)
+
+
+def valid_email(email):
+    local, separator, domain = email.strip().partition("@")
+    return bool(separator and local and "." in domain and
+                not any(char.isspace() for char in email) and "@" not in domain)
+
+
+def document_error(uploads):
+    for label, uploaded in uploads.items():
+        if uploaded is None:
+            return f"Please attach a sample file for {label}."
+        if uploaded.size > 5 * 1024 * 1024:
+            return f"{label}: maximum file size is 5 MB."
+        signature = uploaded.getvalue()[:8]
+        if not (
+            signature.startswith(b"%PDF-")
+            or signature.startswith(b"\x89PNG\r\n\x1a\n")
+            or signature.startswith(b"\xff\xd8\xff")
+        ):
+            return f"{label}: attach a valid sample PDF, PNG or JPEG."
+    return None
+
+
+def document_metadata(uploads):
+    # Never retain document contents, filenames or identity numbers.
+    return [{"type": label, "size": uploaded.size} for label, uploaded in uploads.items()]
+
+
+def quote_price(minutes, extras, percent=0, bonus_rate=0):
+    def prorate(hourly_cents):
+        return int((Decimal(minutes) * Decimal(hourly_cents) / Decimal(60))
+                   .quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    gross = prorate(CLEANER_GROSS_CENTS)
+    labour = prorate(CUSTOMER_HOURLY_CENTS)
+    platform = labour - gross
+    # Discounts apply only to the platform/admin portion.
+    discount = platform * percent // 100
+    bonus = prorate(bonus_rate)
+    additions = sum(EXTRAS[item] * 100 for item in extras)
+    return {
+        "gross": gross, "platform": platform, "discount": discount,
+        "bonus": bonus, "extras": additions, "total": labour - discount + additions,
+        "platform_after_promotion": platform - discount - bonus,
+    }
+
+
+def capacity_bonus(area, service, starts, hours):
+    if starts is None:
+        return 0, 0, False
+    count = sum(
+        area in person["areas"] and service in person["services"]
+        and starts in slots_for(key, starts.date(), hours)
+        for key, person in CLEANERS.items()
+    )
+    urgent = 0 < (starts - now()).total_seconds() <= 24 * 3600
+    # Platform-funded pilot policy. Customer price does not surge.
+    bonus_cents = (500 if count <= 3 else 0) + (300 if urgent else 0)
+    return bonus_cents, count, urgent
+
+
+def settlement_text(order):
+    final = order["final_quote"]
+    return "\n".join([
+        "LUZERN CLEAN · DEMO VISIT SUMMARY",
+        f"Reference: {order['id']}",
+        f"Service: {order['service']}",
+        f"Visit: {visit_label(order)}",
+        f"Billable minutes: {order['actual_minutes']}",
+        f"Cleaner gross pay: {money(final['gross'])}",
+        f"Platform-funded incentive: {money(final['bonus'])}",
+        f"Platform administration: {money(final['platform'])}",
+        f"Customer offer: -{money(final['discount'])}",
+        f"Additional services: {money(final['extras'])}",
+        f"Customer total: {money(final['total'])}",
+        "Prototype calculation only. No payment or payroll has been executed.",
+    ])
+
+
+def household_verification():
+    back(ACCOUNT_PAGE)
+    hero("Household onboarding", "A clear home profile helps both sides prepare for the visit.")
+    st.caption("Sample files only. The prototype keeps document type and size, and discards file contents after submission.")
+    version = state.lc_upload_version
+    labels = [DOCUMENTS[0], DOCUMENTS[2], DOCUMENTS[3]]
+    with st.form(f"household_{version}"):
+        label = st.text_input("Household label", value=state.lc_household.get("label", ""), max_chars=60)
+        area = st.selectbox("Municipality", list(AREAS))
+        materials = st.multiselect("Available cleaning materials",
+            ["Vacuum cleaner", "Mop", "Gloves", "Microfibre cloths", "General cleaner"])
+        uploads = {
+            name: st.file_uploader(name, type=["pdf", "png", "jpg", "jpeg"],
+                key=f"household_{version}_{index}")
+            for index, name in enumerate(labels)
+        }
+        consent = st.checkbox("I accept the pilot terms and consent to the sample document check.")
+        submitted = st.form_submit_button("Save household onboarding", type="primary")
+    if submitted:
+        error = document_error(uploads)
+        if not label.strip() or not consent:
+            st.error("Enter a household label and accept the pilot terms.")
+        elif error:
+            st.error(error)
+        else:
+            state.lc_household = {
+                "label": label.strip(), "area": area, "materials": materials,
+                "documents": document_metadata(uploads),
+                "status": "Pending human review", "submitted": now(),
+            }
+            state.lc_upload_version += 1
+            st.rerun()
+    if state.lc_household:
+        st.success("Sample onboarding saved · Pending human review")
+        st.text(state.lc_household["label"])
+        if st.button("Delete household sample record"):
+            state.lc_household = {}
+            st.rerun()
+
+
+def partnerships():
+    hero("Local business. Shared value.", "Connect households, cleaners and local organisations around Lucerne.")
+    st.caption("Partnership opportunities below are proposals. No company affiliation or signed partnership is claimed.")
+    offerings = [
+        ("Property managers", "Move-in and move-out referrals, tenant information and coordinated handover requests."),
+        ("Local employers", "Employee cleaning benefits, referral programmes and pilot participation."),
+        ("Cleaning agencies", "Mutual referrals and overflow jobs when schedules are full."),
+        ("Product brands", "Optional sponsored workshops, product trials and shared learning."),
+        ("Payroll & insurance providers", "Explore administrative support and suitable cover before launch."),
+        ("Community organisations", "Connect student, local and expat communities with cleaner training and outreach."),
+    ]
+    for offset in range(0, len(offerings), 3):
+        for col, (title, text) in zip(st.columns(3), offerings[offset:offset + 3]):
+            with col, st.container(border=True):
+                st.subheader(title)
+                st.write(text)
+    st.subheader("Propose a local partnership")
+    with st.form("partner"):
+        company = st.text_input("Organisation", max_chars=100)
+        name = st.text_input("Contact name", max_chars=80)
+        email = st.text_input("Work email", max_chars=120)
+        kind = st.selectbox("Partnership type", [item[0] for item in offerings])
+        area = st.selectbox("Primary municipality", list(AREAS))
+        volume = st.selectbox("Expected monthly visits", ["Exploring", "1–5", "6–20", "21+"])
+        idea = st.text_area("What could we build together?", max_chars=800)
+        consent = st.checkbox("I agree to save this sample inquiry for this session.")
+        sent = st.form_submit_button("Save partnership inquiry", type="primary")
+    if sent:
+        if not company.strip() or not name.strip() or not valid_email(email) or not idea.strip() or not consent:
+            st.error("Complete the organisation, contact, email, proposal and consent.")
+        else:
+            ref = "B2B-" + uuid4().hex[:6].upper()
+            state.lc_partnerships.append({
+                "reference": ref, "company": company.strip(), "name": name.strip(),
+                "email": email.strip(), "type": kind, "area": area,
+                "volume": volume, "idea": idea.strip(),
+            })
+            st.success(f"Sample inquiry saved · {ref}. No message has been sent.")
+    with st.expander("My inquiries in this session"):
+        for inquiry in state.lc_partnerships:
+            st.text(f"{inquiry['company']} · {inquiry['type']} · {inquiry['reference']}")
+
+
+def community():
+    hero("Cleaner Community", "Share capacity, learn together and make local work easier to organise.")
+    training, incentives, pilot = st.tabs(["Learning & support", "Supply incentives", "Pilot dashboard"])
+    with training:
+        for title, content in [
+            ("Cleaner circle", "If a cleaner cannot cover a visit, operations can help request an approved replacement. A customer confirms the replacement first."),
+            ("Shared knowledge", "Proposed workshops cover cleaning techniques, safe product use and customer communication."),
+            ("Brand-supported learning", "Potential product partners can sponsor optional training. Participation does not require a purchase."),
+            ("Local first", "Match work within nearby municipalities to reduce avoidable travel. Environmental outcomes need measurement during the pilot."),
+        ]:
             with st.container(border=True):
-                st.text(f"{item['name']} · {item['reference']}")
-                st.caption("Application saved · " + ", ".join(item["areas"]))
+                st.subheader(title)
+                st.write(content)
+    with incentives:
+        st.write("The hourly cleaner gross rate is fixed at CHF 35. Eligible incentives are shown before a booking is accepted.")
+        a, b = st.columns(2)
+        with a:
+            area = st.selectbox("Area", list(AREAS), key="incentive_area")
+            service = st.selectbox("Service", list(SERVICES), key="incentive_service")
+            hours = st.slider("Visit hours", SERVICES[service][0], 8, SERVICES[service][0])
+        with b:
+            day = st.date_input("Date", min_value=now().date(), value=now().date() + timedelta(days=1))
+            hour = st.selectbox("Start hour", list(range(8, 21 - hours)))
+        starts = datetime.combine(day, time(hour), tzinfo=SWISS_TIME)
+        bonus, count, urgent = capacity_bonus(area, service, starts, hours)
+        if starts <= now():
+            st.info("Select a future time to inspect capacity.")
+        else:
+            a, b, c = st.columns(3)
+            a.metric("Available sample cleaners", count)
+            b.metric("Low-supply threshold", "3 or fewer")
+            c.metric("Cleaner bonus", f"{money(bonus)}/hour")
+            st.caption("Bonus = CHF 5/hour for low supply + CHF 3/hour for a booking within 24 hours. Maximum CHF 8/hour. Only eligible, available cleaners can accept.")
+            st.write(f"Bonus for this duration · **{money(bonus * hours)}**")
+            if count == 0:
+                st.warning("No cleaner can cover this slot. The incentive indicates a recruitment need, not a bookable service.")
+            st.info("The platform funds the incentive. It is locked with the booking and reduces the platform contribution, potentially below zero during the pilot.")
+    with pilot:
+        completed = [order for order in state.lc_orders if order["status"] == "Completed"]
+        minutes = sum(order.get("actual_minutes", 0) for order in completed)
+        paid = sum(order.get("final_quote", {}).get("gross", 0) for order in completed)
+        bonuses = sum(order.get("final_quote", {}).get("bonus", 0) for order in completed)
+        a, b, c = st.columns(3)
+        a.metric("Sample profiles", len(CLEANERS))
+        b.metric("Recorded completed hours", f"{minutes / 60:.1f}")
+        c.metric("Cleaner gross + incentives", money(paid + bonuses))
+        st.caption("These figures describe this session only.")
+        st.write("Pilot measurement plan: repeat bookings, cleaner retention, declared hours, customer satisfaction, travel distance and training participation.")
+        st.write("Workshop focus: resource and network analysis, sharing model, sustainability, reflection and market fit.")
+
+
+def terms():
+    hero("Terms & Privacy", "Pilot operating proposal for the Luzern Clean presentation.")
+    st.caption(TERMS_VERSION + " · Draft for team discussion and launch review.")
+    booking_tab, cleaner_tab, privacy_tab = st.tabs(["Household bookings", "Cleaner participation", "Privacy & support"])
+    with booking_tab:
+        st.markdown("""
+**Service and employment concept**
+
+The household is the proposed employer. Luzern Clean coordinates matching and intends
+to support administration, payroll and provider relationships. Live contracts, payroll,
+statutory deductions, employer costs and insurance arrangements require confirmation
+before the service can launch. This prototype records requests and calculates estimates.
+
+**Pricing**
+
+Cleaner gross pay is CHF 35 per hour. The sample customer labour rate is CHF 42.68 per
+hour, including CHF 7.68 for platform administration. Extras are separately itemised.
+Employer contributions are not yet included in this pilot estimate. A time-slot
+discount applies only to the administration component. Platform-funded cleaner
+incentives are shown separately and are fixed when the booking is requested.
+
+**Time and scope**
+
+The booking shows estimated hours. Agreed billable minutes determine the final demo
+calculation. Additional time requires household approval. Add-on tasks must fit within
+the agreed duration. High-level exterior work, hazardous materials and specialist
+cleaning are outside this prototype's scope.
+
+**Cancellation proposal**
+
+More than 48 hours before the visit: no charge.
+From 24 through 48 hours before the visit: 50% of estimated cleaner gross pay.
+Less than 24 hours before the visit: 100% of estimated cleaner gross pay.
+Compensation is allocated fully to the cleaner. Extras and platform fees are excluded.
+This prototype calculates a compensation record and does not process a payment.
+
+**Problems or replacement requests**
+
+Report access issues, unsafe conditions or service concerns through the support form.
+A replacement must be agreed with the household. A complaint is recorded for review.
+No automatic insurance or service guarantee is created by this prototype.
+""")
+    with cleaner_tab:
+        st.markdown("""
+**Joining the network**
+
+Apply, submit the sample document checklist, attend an interview and complete the
+proposed assessment. Upload receipt means pending review. A human decision is required
+before platform approval. Uploaded records do not establish official certification.
+
+**Fair pay and choice**
+
+CHF 35/hour is the fixed gross hourly pay assumption. It is not a net-pay estimate.
+Eligible low-supply and short-notice bonuses are funded by the platform and added to
+gross pay. Cleaners can accept or decline offered bookings.
+
+**Documents**
+
+The proposed review covers identity, work eligibility, criminal record and debt
+collection extracts, plus experience and references. The need, proportionality,
+review criteria and retention of each record must be confirmed before live onboarding.
+
+**Community**
+
+Learning, product trials and partnership activities are optional. Partner listings are
+opportunities for collaboration, and do not indicate signed agreements.
+""")
+    with privacy_tab:
+        st.markdown("""
+**Prototype data handling**
+
+Sample personal details, bookings, inquiries and document metadata stay in the current
+Streamlit session. They can disappear when the session ends. Files selected in the
+uploader travel to the application server and are checked in memory. The application
+does not write document bytes to disk, publish them, or send them to a partner.
+After successful submission the uploader is reset, and only document type and size
+are retained. Use blank/sample documents without personal information.
+
+**Service integrations**
+
+Google Maps buttons open the selected town or route on Google's service. The built-in
+map uses town-level coordinates. Card choices are demonstration labels.
+No payment, payroll, notification or external document verification is executed.
+
+**Your controls**
+
+Remove saved addresses or payment labels from Account. Household onboarding records
+can be deleted on the onboarding page. Use the button below to clear your session.
+A production service needs authenticated accounts, access-controlled storage, an
+identified data controller, a retention schedule and suitable provider agreements.
+""")
+        if st.button("Clear all application session data"):
+            for key in list(state):
+                if key.startswith("lc_"):
+                    del state[key]
+            st.rerun()
+        st.subheader("Report a problem")
+        with st.form("support"):
+            category = st.selectbox("Topic", ["Booking", "Cleaner application", "Safety", "Privacy", "Other"])
+            reference = st.text_input("Reference, if any", max_chars=50)
+            message = st.text_area("Message · sample details only", max_chars=1000)
+            if st.form_submit_button("Save support request"):
+                if not message.strip():
+                    st.error("Please enter a message.")
+                else:
+                    ticket = "SUP-" + uuid4().hex[:6].upper()
+                    state.lc_tickets.append({"reference": ticket, "booking": reference,
+                        "category": category, "message": message.strip()})
+                    st.success(f"Sample support request saved · {ticket}. No message has been sent.")
+
 
 
 EXPLORE_PAGE = st.Page(explore, title="Explore", icon=":material/explore:", default=True)
@@ -893,11 +1296,16 @@ ADDRESSES_PAGE = st.Page(addresses, title="Saved addresses", url_path="addresses
 PAYMENTS_PAGE = st.Page(payments, title="Payment methods", url_path="payments")
 SETTINGS_PAGE = st.Page(settings, title="Account settings", url_path="settings")
 
-MAIN_PAGES = [EXPLORE_PAGE, MAP_PAGE, BOOKINGS_PAGE, ACCOUNT_PAGE, ABOUT_PAGE, JOIN_PAGE]
+PARTNER_PAGE = st.Page(partnerships, title="Business & Partners", icon=":material/handshake:", url_path="partners")
+COMMUNITY_PAGE = st.Page(community, title="Cleaner Community", icon=":material/groups:", url_path="community")
+TERMS_PAGE = st.Page(terms, title="Terms & Privacy", icon=":material/policy:", url_path="terms")
+VERIFICATION_PAGE = st.Page(household_verification, title="Household onboarding", url_path="household-onboarding")
+MAIN_PAGES = [EXPLORE_PAGE, MAP_PAGE, BOOKINGS_PAGE, ACCOUNT_PAGE, ABOUT_PAGE, JOIN_PAGE,
+              PARTNER_PAGE, COMMUNITY_PAGE, TERMS_PAGE]
 page = st.navigation(
     [
         *MAIN_PAGES, PROFILE_PAGE, CHECKOUT_PAGE, DETAIL_PAGE,
-        PERSONAL_PAGE, ADDRESSES_PAGE, PAYMENTS_PAGE, SETTINGS_PAGE,
+        PERSONAL_PAGE, ADDRESSES_PAGE, PAYMENTS_PAGE, SETTINGS_PAGE, VERIFICATION_PAGE,
     ],
     position="hidden",
 )
@@ -978,7 +1386,11 @@ st.html(
     """
 )
 
-for column, destination in zip(st.columns([1, 1.2, 1, 1, 1, 1.6]), MAIN_PAGES):
+with st.sidebar:
+    st.markdown("### Luzern Clean")
+    for destination in MAIN_PAGES:
+        st.page_link(destination)
+for column, destination in zip(st.columns(4), [EXPLORE_PAGE, MAP_PAGE, BOOKINGS_PAGE, ACCOUNT_PAGE]):
     with column:
         st.page_link(destination, width="stretch")
 
